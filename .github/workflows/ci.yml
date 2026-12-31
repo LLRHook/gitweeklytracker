@@ -28,3 +28,6 @@ jobs:
 
       - name: Bash syntax
         run: bash -n git-weekly-report.sh
+
+      - name: Unit and regression tests
+        run: python -m unittest discover -s tests -v

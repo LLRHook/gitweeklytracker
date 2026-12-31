@@ -5,6 +5,7 @@ import os
 from datetime import date
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.columns import Columns
@@ -333,8 +334,8 @@ def render_git_table(git_data: GitAnalytics) -> Table:
         net = s.insertions - s.deletions
         net_color = "green" if net >= 0 else "red"
         table.add_row(
-            s.repo_name,
-            s.email.split("@")[0],
+            escape(s.repo_name),
+            escape(s.email.split("@")[0]),
             str(s.commits),
             f"+{s.insertions:,}",
             f"-{s.deletions:,}",
@@ -396,7 +397,7 @@ def render_git_top_files(git_data: GitAnalytics) -> Table:
     table.add_column("File", style="white", no_wrap=True)
 
     for count, filepath in git_data.top_files:
-        table.add_row(str(count), filepath)
+        table.add_row(str(count), escape(filepath))
 
     return table
 
@@ -550,6 +551,14 @@ def main():
         console.print(Rule("[bold magenta]Git Activity[/]", style="magenta"))
         console.print()
         console.print(f"[dim]No git commits found in the last {REPORT_DAYS} days.[/]")
+
+    if git_data and git_data.incomplete_repos:
+        console.print()
+        console.print(
+            f"[yellow]Warning: {len(git_data.incomplete_repos)} repo(s) did not complete cleanly and were excluded from totals:[/]"
+        )
+        for rpath, reason in git_data.incomplete_repos:
+            console.print(f"  [dim]{escape(rpath)}: {escape(reason)}[/]")
 
     console.print()
     console.print(render_summary(claude_data, git_data))
