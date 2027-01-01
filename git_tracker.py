@@ -4,7 +4,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 import json
 import os
 import signal
@@ -512,6 +512,42 @@ def _parse_numstat_stream(
     )
 
 
+@dataclass(frozen=True)
+class Calendar:
+    """Half-open author-date interval in a named zone or the machine's local zone."""
+
+    start: date
+    end: date
+    zone: tzinfo | None = None
+
+    def __post_init__(self) -> None:
+        if self.start >= self.end:
+            raise ValueError("calendar END must be later than START")
+
+
+def _calendar_counts(chunks: Iterable[bytes], period: Calendar) -> Counter[date] | None:
+    """Consume newline-delimited %at values without retaining the history."""
+    counts: Counter[date] = Counter()
+    pending = b""
+    for chunk in chunks:
+        rows = (pending + chunk).split(b"\n")
+        pending = rows.pop()
+        if len(pending) > 20:
+            return None
+        for raw in rows:
+            if len(raw) > 20 or not raw.isdigit():
+                return None
+            try:
+                instant = datetime.fromtimestamp(int(raw), timezone.utc)
+                day = instant.astimezone(period.zone).date()
+            except (OverflowError, OSError, ValueError):
+                return None
+            if period.start <= day < period.end:
+                counts[day] += 1
+    # tformat terminates the last record too. A partial record is a failed scan.
+    return counts if not pending else None
+
+
 def _collect_repo_data(
     repo_path: str,
     emails: list[str],
@@ -519,6 +555,8 @@ def _collect_repo_data(
     until_iso: str,
     timeout: int = _DEFAULT_STREAM_TIMEOUT,
     collect_daily: bool = False,
+    *,
+    calendar: Calendar | None = None,
 ) -> _RepoAggregate:
     """Single-pass streaming data collection for all configured emails in one repo.
 
@@ -527,18 +565,23 @@ def _collect_repo_data(
     """
     repo_name = os.path.basename(repo_path.rstrip("/\\"))
     cmd = ["git", "-C", repo_path]
-    if collect_daily:
+    if collect_daily or calendar is not None:
         # A damaged .git directory must not fall back to a parent repository.
         cmd.extend(["--git-dir=.git", "--work-tree=."])
     cmd.extend(["log", "--fixed-strings", "--no-show-signature"])
     cmd.extend(f"--author={email}" for email in emails)
-    cmd.extend([
-        f"--since={since_iso}",
-        f"--until={until_iso}",
-        "--format=%x1e%ai%x1f%aN%x1f%aE",
-        "--numstat",
-        "-z",
-    ])
+    if calendar is not None:
+        # Committer timestamps can differ from author timestamps by years.
+        # Read matching author instants from local HEAD, without diffs or names.
+        cmd.extend(["--no-patch", "--no-notes", "--no-decorate", "--no-color", "--format=tformat:%at"])
+    else:
+        cmd.extend([
+            f"--since={since_iso}",
+            f"--until={until_iso}",
+            "--format=%x1e%ai%x1f%aN%x1f%aE",
+            "--numstat",
+            "-z",
+        ])
 
     popen_kwargs: dict = {
         "stdout": subprocess.PIPE,
@@ -611,7 +654,15 @@ def _collect_repo_data(
             read_failed = True
 
     try:
-        agg = _parse_numstat_stream(_chunks(), repo_path, repo_name, emails, collect_daily)
+        if calendar is None:
+            agg = _parse_numstat_stream(_chunks(), repo_path, repo_name, emails, collect_daily)
+        else:
+            counts = _calendar_counts(_chunks(), calendar)
+            agg = _empty_repo_aggregate(repo_path, repo_name, emails)
+            if counts is None:
+                agg.incomplete_reason = "invalid or incomplete author timestamps"
+            else:
+                agg.local_commits = counts
     finally:
         timer.cancel()
         if proc.stdout is not None:
@@ -668,28 +719,76 @@ def _compute_streak_from_dates(all_dates: set[date]) -> int:
 
 def _write_daily_json(
     path: str | os.PathLike, totals: Counter[date], complete: bool,
+    *, calendar: Calendar | None = None,
 ) -> None:
-    """Publish only the allowed fields, replacing the file after a successful write."""
-    payload = {
-        "format": "gitweekly.daily",
-        "version": 1,
-        "complete": complete,
-        "days": [
-            {"date": day.isoformat(), "commits": count}
-            for day, count in sorted(totals.items())
-        ],
-    }
+    """Publish atomically. Only fill zeroes for a fully scanned, explicit interval."""
+    if complete and calendar is not None:
+        days = (calendar.start + timedelta(days=i) for i in range((calendar.end - calendar.start).days))
+    else:
+        days = iter(sorted(totals))
     tmp = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=os.path.dirname(os.path.abspath(path)), delete=False
     )
     try:
         with tmp:
-            json.dump(payload, tmp, separators=(",", ":"))
-            tmp.write("\n")
+            tmp.write('{"format":"gitweekly.daily","version":1,"complete":')
+            tmp.write('true' if complete else 'false')
+            tmp.write(',"days":[')
+            for index, day in enumerate(days):
+                if index:
+                    tmp.write(",")
+                tmp.write(json.dumps({"date": day.isoformat(), "commits": totals[day]},
+                                     separators=(",", ":")))
+            tmp.write("]}\n")
         os.replace(tmp.name, path)
     finally:
         if os.path.exists(tmp.name):
             os.unlink(tmp.name)
+
+
+def export_calendar(
+    path: str | os.PathLike, emails: list[str], repo_paths: list[str] | None,
+    period: Calendar, *, max_workers: int = _DEFAULT_MAX_WORKERS,
+    timeout: int = _DEFAULT_STREAM_TIMEOUT,
+) -> bool:
+    """Export one count per matching author header per root. Return coverage."""
+    if not emails or not all(e.strip() for e in emails):
+        raise ValueError("calendar requires GIT_REPORT_EMAILS")
+    if not repo_paths:
+        raise ValueError("calendar requires explicit GIT_REPORT_REPOS")
+    roots, missing = _daily_repos(repo_paths)
+    complete = bool(roots) and not missing
+    totals: Counter[date] = Counter()
+
+    def collect(root: str) -> _RepoAggregate:
+        return _collect_repo_data(root, emails, "", "", timeout, calendar=period)
+
+    if roots:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(roots)))) as pool:
+            for agg in pool.map(collect, roots):
+                if agg.incomplete_reason is None:
+                    totals.update(agg.local_commits)
+                else:
+                    complete = False
+    _write_daily_json(path, totals, complete, calendar=period)
+    return complete
+
+
+def _calendar_args(bounds: list[str], zone_name: str | None) -> Calendar:
+    try:
+        start, end = (date.fromisoformat(raw) for raw in bounds)
+        if [start.isoformat(), end.isoformat()] != bounds:
+            raise ValueError
+    except ValueError:
+        raise ValueError("calendar dates must use YYYY-MM-DD") from None
+    zone = None
+    if zone_name is not None:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            zone = timezone.utc if zone_name == "UTC" else ZoneInfo(zone_name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ValueError("calendar needs a known IANA time zone or UTC") from None
+    return Calendar(start, end, zone)
 
 
 def get_git_analytics(
@@ -837,8 +936,29 @@ def main(argv: list[str] | None = None) -> None:
         "--daily-json", metavar="FILE",
         help="also export local daily commit totals for explicit GIT_REPORT_REPOS roots",
     )
+    parser.add_argument(
+        "--calendar", nargs=2, metavar=("START", "END"),
+        help="export only author dates from START inclusive to END exclusive (YYYY-MM-DD)",
+    )
+    parser.add_argument("--zone", help="IANA time zone for --calendar (default: system local)")
     args = parser.parse_args(argv)
+    if args.zone is not None and args.calendar is None:
+        parser.error("--zone requires --calendar")
+    if args.calendar is not None and args.daily_json is None:
+        parser.error("--calendar requires --daily-json")
     emails, repo_paths = load_env_config()
+    if args.calendar is not None:
+        try:
+            period = _calendar_args(args.calendar, args.zone)
+            ok = export_calendar(args.daily_json, emails, repo_paths, period)
+        except ValueError as exc:
+            parser.error(str(exc))
+        except OSError:
+            parser.error("could not write calendar to the requested destination")
+        if not ok:
+            parser.exit(1, "Incomplete calendar written. At least one root could not be scanned.\n")
+        print(f"Calendar saved for [{period.start}, {period.end}).")
+        return
     if not emails and args.daily_json is None:
         print("No GIT_REPORT_EMAILS set in .env")
     else:

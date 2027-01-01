@@ -67,6 +67,20 @@ The tracker streams a single history traversal per selected repository for all a
 
 Run `python -m unittest discover -s tests -v` for the synthetic Git regression suite. It uses temporary repositories and skips the Bash checks if Bash is unavailable.
 
+### Export a calendar for a worklog review
+
+For a saved period, use the inclusive start and exclusive end dates from its report. Set `GIT_REPORT_EMAILS` and `GIT_REPORT_REPOS` to filters and exact repository roots. This command writes a `gitweekly.daily` file that `timesheet-report --git` accepts.
+
+```sh
+python git_tracker.py --daily-json period.json --calendar 2026-03-02 2026-03-16 --zone America/New_York
+```
+
+This mode prints dates only. It uses the local time zone unless you choose UTC or an IANA zone. Windows users can install the requirements to get the IANA database. Match the worklog calendar, including daylight-saving changes.
+
+- The count uses [Git author timestamps](https://git-scm.com/docs/pretty-formats) across the locally available history of each root's current HEAD. It skips file diffs, repository discovery, paths and subjects. It walks matching history even when the committer date falls outside the interval. That can take longer on very old histories with few file changes. No branches are fetched.
+- A zero means no matching headers in those local histories. Shallow clones and other branches can omit work. Duplicate root paths are collapsed, but a commit in two separate clones counts twice. Filters are literal author-header substrings. Several matching filters within a root still produce one count.
+- Successful scans fill every calendar day. On missing roots, malformed timestamps, timeouts or failed commands the file says `"complete":false`, retains only observed days from successful roots and the CLI exits 1. Invalid arguments exit 2. Use a new destination because a successful write, including a partial report, replaces the requested file.
+
 ### Optional daily Git totals
 
 Set `GIT_REPORT_EMAILS` and `GIT_REPORT_REPOS` to your filters and exact repository roots. Run `python git_tracker.py --daily-json daily.json` or pass `daily_json="daily.json"` to `get_git_analytics(emails, repo_paths, ...)`. Export skips discovery and parent scans. It replaces the file and keeps the terminal report and per-email totals unchanged.
