@@ -67,6 +67,16 @@ The tracker streams a single history traversal per selected repository for all a
 
 Run `python -m unittest discover -s tests -v` for the synthetic Git regression suite. It uses temporary repositories and skips the Bash checks if Bash is unavailable.
 
+### Optional daily Git totals
+
+Set `GIT_REPORT_EMAILS` and `GIT_REPORT_REPOS` to your filters and exact repository roots. Run `python git_tracker.py --daily-json daily.json` or pass `daily_json="daily.json"` to `get_git_analytics(emails, repo_paths, ...)`. Export skips discovery and parent scans. It replaces the file and keeps the terminal report and per-email totals unchanged.
+
+```json
+{"format":"gitweekly.daily","version":1,"complete":true,"days":[{"date":"2026-03-02","commits":3}]}
+```
+
+The same Git pass counts each matching commit once per selected repository, even for overlapping filters. Dates use the author timestamp in the reporting machine’s local time zone. Only observed dates appear, in order. Missing dates are unknown. `complete: false` means some data was omitted. Use these counts for context only, never to assign hours or create time entries.
+
 ## Report contents
 
 - **Per-email breakdown** with a table per author showing commits, insertions, and deletions for each repo (with subtotals)

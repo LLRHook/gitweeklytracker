@@ -1,12 +1,16 @@
 """Git activity tracking - port of git-weekly-report.sh logic to Python."""
 
+import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Iterable
 
@@ -253,7 +257,10 @@ def _discover_repos(
                 if _repo_has_author_commits(repo_dir, emails):
                     repos.append(repo_dir)
 
-    # Deduplicate
+    return _unique_repos(repos)
+
+
+def _unique_repos(repos: list[str]) -> list[str]:
     seen = set()
     unique = []
     for r in repos:
@@ -264,6 +271,20 @@ def _discover_repos(
     return unique
 
 
+def _daily_repos(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Accept only named roots, so an omitted input cannot silently look complete."""
+    repos = []
+    missing = []
+    for path in paths:
+        root = os.path.abspath(os.path.expanduser(path.strip()))
+        entry = os.path.join(root, ".git")
+        if path.strip() and (os.path.isdir(entry) or os.path.isfile(entry)):
+            repos.append(root)
+        else:
+            missing.append((path, "expected an explicit repository root"))
+    return _unique_repos(repos), missing
+
+
 @dataclass
 class _RepoAggregate:
     """Bounded streaming aggregate collected from one git log call per repo."""
@@ -272,6 +293,8 @@ class _RepoAggregate:
     commit_dates: set[date]
     file_counts: dict[str, int]
     incomplete_reason: str | None = None
+    local_commits: Counter[date] = field(default_factory=Counter)
+    daily_complete: bool = True
 
 
 def _empty_repo_aggregate(
@@ -297,6 +320,7 @@ def _parse_numstat_stream(
     repo_path: str,
     repo_name: str,
     emails: list[str],
+    collect_daily: bool = False,
 ) -> _RepoAggregate:
     """Parse a byte stream from `git log --format=%x1e%ai%x1f%aN%x1f%aE --numstat -z`.
 
@@ -312,6 +336,8 @@ def _parse_numstat_stream(
     day_counts: dict[str, int] = {d: 0 for d in DAY_NAMES}
     commit_dates: set[date] = set()
     raw_file_counts: dict[bytes, int] = {}
+    local_commits: Counter[date] = Counter()
+    daily_complete = True
 
     if not emails:
         return _RepoAggregate(stats_by_email, day_counts, commit_dates, {})
@@ -339,7 +365,7 @@ def _parse_numstat_stream(
 
     def _process_token(token: bytes) -> None:
         nonlocal state, expect_first_stat, active_indices, active_count
-        nonlocal pending_ins, pending_del
+        nonlocal pending_ins, pending_del, daily_complete
 
         if state == _STATE_EXPECT_OLD_PATH:
             state = _STATE_EXPECT_NEW_PATH
@@ -363,6 +389,7 @@ def _parse_numstat_stream(
             header = token[1:]
             parts = header.split(b"\x1f", 2)
             if len(parts) < 3:
+                daily_complete = False
                 active_indices = ()
                 active_count = 0
                 return
@@ -385,6 +412,17 @@ def _parse_numstat_stream(
             active_count = len(matched)
             if active_count == 0:
                 return
+
+            # One header per commit, even when several identity filters match.
+            # Keep the legacy author-zone weekday and streak calculations below.
+            if collect_daily:
+                try:
+                    authored = datetime.fromisoformat(date_raw.decode("ascii"))
+                    if authored.tzinfo is None:
+                        raise ValueError("missing author offset")
+                    local_commits[authored.astimezone().date()] += 1
+                except (ValueError, OverflowError, OSError):
+                    daily_complete = False
 
             for idx in matched:
                 stats_by_email[idx].commits += 1
@@ -469,6 +507,8 @@ def _parse_numstat_stream(
         day_counts=day_counts,
         commit_dates=commit_dates,
         file_counts=file_counts,
+        local_commits=local_commits,
+        daily_complete=daily_complete and not buf and state == _STATE_NORMAL,
     )
 
 
@@ -478,6 +518,7 @@ def _collect_repo_data(
     since_iso: str,
     until_iso: str,
     timeout: int = _DEFAULT_STREAM_TIMEOUT,
+    collect_daily: bool = False,
 ) -> _RepoAggregate:
     """Single-pass streaming data collection for all configured emails in one repo.
 
@@ -485,7 +526,11 @@ def _collect_repo_data(
     git exit (other than an unborn HEAD with zero commits).
     """
     repo_name = os.path.basename(repo_path.rstrip("/\\"))
-    cmd = ["git", "-C", repo_path, "log", "--fixed-strings", "--no-show-signature"]
+    cmd = ["git", "-C", repo_path]
+    if collect_daily:
+        # A damaged .git directory must not fall back to a parent repository.
+        cmd.extend(["--git-dir=.git", "--work-tree=."])
+    cmd.extend(["log", "--fixed-strings", "--no-show-signature"])
     cmd.extend(f"--author={email}" for email in emails)
     cmd.extend([
         f"--since={since_iso}",
@@ -511,6 +556,7 @@ def _collect_repo_data(
         return _empty_repo_aggregate(repo_path, repo_name, emails, f"os error: {exc}")
 
     timed_out = False
+    read_failed = False
     bytes_read = 0
     stderr_chunks: list[bytes] = []
     stderr_captured = 0
@@ -550,7 +596,7 @@ def _collect_repo_data(
     timer.start()
 
     def _chunks() -> Iterable[bytes]:
-        nonlocal bytes_read
+        nonlocal bytes_read, read_failed
         stdout = proc.stdout
         if stdout is None:
             return
@@ -562,10 +608,10 @@ def _collect_repo_data(
                 bytes_read += len(chunk)
                 yield chunk
         except OSError:
-            pass
+            read_failed = True
 
     try:
-        agg = _parse_numstat_stream(_chunks(), repo_path, repo_name, emails)
+        agg = _parse_numstat_stream(_chunks(), repo_path, repo_name, emails, collect_daily)
     finally:
         timer.cancel()
         if proc.stdout is not None:
@@ -586,7 +632,10 @@ def _collect_repo_data(
     if timed_out:
         return _empty_repo_aggregate(repo_path, repo_name, emails, "timeout")
 
-    if proc.returncode not in (0, None):
+    if read_failed:
+        return _empty_repo_aggregate(repo_path, repo_name, emails, "git output read failed")
+
+    if proc.returncode != 0:
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
         # A brand-new repository with an unborn HEAD exits 128 with no commits;
         # treat that as an empty repo rather than an error.
@@ -617,6 +666,32 @@ def _compute_streak_from_dates(all_dates: set[date]) -> int:
     return max_streak
 
 
+def _write_daily_json(
+    path: str | os.PathLike, totals: Counter[date], complete: bool,
+) -> None:
+    """Publish only the allowed fields, replacing the file after a successful write."""
+    payload = {
+        "format": "gitweekly.daily",
+        "version": 1,
+        "complete": complete,
+        "days": [
+            {"date": day.isoformat(), "commits": count}
+            for day, count in sorted(totals.items())
+        ],
+    }
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=os.path.dirname(os.path.abspath(path)), delete=False
+    )
+    try:
+        with tmp:
+            json.dump(payload, tmp, separators=(",", ":"))
+            tmp.write("\n")
+        os.replace(tmp.name, path)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+
+
 def get_git_analytics(
     emails: list[str],
     repo_paths: list[str] | None = None,
@@ -624,8 +699,17 @@ def get_git_analytics(
     progress_callback=None,
     max_workers: int = _DEFAULT_MAX_WORKERS,
     timeout: int = _DEFAULT_STREAM_TIMEOUT,
+    *,
+    daily_json: str | os.PathLike | None = None,
 ) -> GitAnalytics | None:
-    """Compute git analytics. Returns None if no emails configured."""
+    """Compute git analytics, optionally exporting local daily totals in the same pass.
+
+    daily_json requires explicit repository roots and author filters. The ordinary
+    report still counts each matching identity and returns None without filters.
+    """
+    collect_daily = daily_json is not None
+    if collect_daily and (not emails or not all(e.strip() for e in emails)):
+        raise ValueError("daily export requires GIT_REPORT_EMAILS")
     if not emails:
         return None
 
@@ -636,37 +720,27 @@ def get_git_analytics(
     start_display = start.strftime("%Y-%m-%d %H:%M")
     end_display = now.strftime("%Y-%m-%d %H:%M")
 
-    repos = _discover_repos(
-        emails, repo_paths, progress_callback, max_workers=max_workers
-    )
-    if not repos:
-        return GitAnalytics(
-            per_repo=[], daily_activity={d: 0 for d in DAY_NAMES},
-            top_files=[], longest_streak=0, total_commits=0,
-            total_insertions=0, total_deletions=0, net_change=0,
-            active_repo_count=0, repos_scanned=0,
-            start_date=start_display, end_date=end_display, emails=emails,
-            incomplete_repos=[],
+    incomplete_repos: list[tuple[str, str]] = []
+    if collect_daily:
+        if not repo_paths:
+            raise ValueError("daily export requires explicit GIT_REPORT_REPOS")
+        repos, incomplete_repos = _daily_repos(repo_paths)
+    else:
+        repos = _discover_repos(
+            emails, repo_paths, progress_callback, max_workers=max_workers
         )
 
-    if progress_callback:
+    if repos and progress_callback:
         progress_callback(0, len(repos), "Scanning git repos...")
+
+    def collect(repo: str) -> _RepoAggregate:
+        return _collect_repo_data(repo, emails, since_iso, until_iso, timeout, collect_daily)
 
     worker_count = min(max(1, max_workers), len(repos))
 
     if worker_count > 1:
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
-            futures = [
-                pool.submit(
-                    _collect_repo_data,
-                    repo,
-                    emails,
-                    since_iso,
-                    until_iso,
-                    timeout,
-                )
-                for repo in repos
-            ]
+            futures = [pool.submit(collect, repo) for repo in repos]
             aggregates: list[_RepoAggregate] = []
             for idx, (repo, fut) in enumerate(zip(repos, futures)):
                 if progress_callback:
@@ -681,22 +755,22 @@ def get_git_analytics(
                 progress_callback(
                     idx, len(repos), f"Scanning {os.path.basename(repo)}..."
                 )
-            aggregates.append(
-                _collect_repo_data(
-                    repo, emails, since_iso, until_iso, timeout
-                )
-            )
+            aggregates.append(collect(repo))
 
     all_stats: list[RepoStats] = []
     day_counts: dict[str, int] = {d: 0 for d in DAY_NAMES}
     file_counts: dict[str, int] = {}
     all_commit_dates: set[date] = set()
-    incomplete_repos: list[tuple[str, str]] = []
+    local_commits: Counter[date] = Counter()
+    daily_complete = True
 
     for repo, agg in zip(repos, aggregates):
         if agg.incomplete_reason is not None:
             incomplete_repos.append((repo, agg.incomplete_reason))
             continue
+        if collect_daily:
+            local_commits.update(agg.local_commits)
+            daily_complete = daily_complete and agg.daily_complete
         for st in agg.stats_by_email:
             if st.commits > 0:
                 all_stats.append(st)
@@ -715,6 +789,9 @@ def get_git_analytics(
     total_ins = sum(s.insertions for s in all_stats)
     total_del = sum(s.deletions for s in all_stats)
     active_repos = len({s.repo_path for s in all_stats})
+
+    if daily_json is not None:
+        _write_daily_json(daily_json, local_commits, daily_complete and not incomplete_repos)
 
     return GitAnalytics(
         per_repo=all_stats,
@@ -752,13 +829,24 @@ def load_env_config(env_path: str | None = None) -> tuple[list[str], list[str] |
     return emails, repo_paths
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Summarize the last week of Git activity.", allow_abbrev=False
+    )
+    parser.add_argument(
+        "--daily-json", metavar="FILE",
+        help="also export local daily commit totals for explicit GIT_REPORT_REPOS roots",
+    )
+    args = parser.parse_args(argv)
     emails, repo_paths = load_env_config()
-    if not emails:
+    if not emails and args.daily_json is None:
         print("No GIT_REPORT_EMAILS set in .env")
     else:
         print(f"Tracking emails: {emails}")
-        data = get_git_analytics(emails, repo_paths, days=7)
+        try:
+            data = get_git_analytics(emails, repo_paths, days=7, daily_json=args.daily_json)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         if data:
             print(f"Repos scanned: {data.repos_scanned}, active: {data.active_repo_count}")
             print(f"Total commits: {data.total_commits}")
@@ -772,3 +860,7 @@ if __name__ == "__main__":
             print("\nPer-repo:")
             for s in data.per_repo:
                 print(f"  {s.repo_name} ({s.email}): {s.commits} commits, +{s.insertions}/-{s.deletions}")
+
+
+if __name__ == "__main__":
+    main()
